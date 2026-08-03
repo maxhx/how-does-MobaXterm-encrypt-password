@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-import sys, os, platform, random, base64, itertools, winreg
+import sys, os, platform, random, base64, itertools, winreg, ctypes, string
+from ctypes import wintypes
 from Crypto.Hash import SHA512
 from Crypto.Cipher import AES
 
 if platform.system().lower() != 'windows':
     print('Please run this script in Windows.')
-    exit(-1)
+    sys.exit(-1)
 
+
+# =====================================================================
+# Legacy MobaXterm (<= v24, no master password) crypto, kept for study.
+# =====================================================================
 class MobaXtermCrypto:
 
     def __init__(self, SysHostname: bytes, SysUsername: bytes, SessionP: bytes = None):
@@ -118,7 +123,7 @@ class MobaXtermCrypto:
             return bytes(pt)
         else:
             raise ValueError('Invalid ciphertext.')
-    
+
     def DecryptCredential(self, Ciphertext: str) -> bytes:
         key = self._KeyCrafter()
 
@@ -140,6 +145,7 @@ class MobaXtermCrypto:
         else:
             raise ValueError('Invalid ciphertext.')
 
+
 class MobaXtermCryptoSafe:
 
     def __init__(self, MasterPassword: bytes):
@@ -157,86 +163,266 @@ class MobaXtermCryptoSafe:
         iv = AES.new(key = self._Key, mode = AES.MODE_ECB).encrypt(b'\x00' * AES.block_size)
         cipher = AES.new(key = self._Key, iv = iv, mode = AES.MODE_CFB, segment_size = 8)
         return cipher.decrypt(base64.b64decode(Ciphertext))
-    
+
     def DecryptCredential(self, Ciphertext: str) -> bytes:
         return self.DecryptPassword(Ciphertext)
 
-def WinRegistryReadValue(Root, SubKey: str, ValueName: str, ExpectValueType: int = None):
-    Key = winreg.OpenKey(Root, SubKey)
-    Value, ValueType = winreg.QueryValueEx(Key, ValueName)
-    if type(ExpectValueType) == int and ValueType != ExpectValueType:
-        raise TypeError('Expect %d, but %d is given.' % (ExpectValueType, ValueType))
-    return Value
 
-if len(sys.argv) == 2:
-    cipher = MobaXtermCryptoSafe(
-        sys.argv[1].encode('ansi')
-    )
-else:
-    Value, ValueType = winreg.QueryValueEx(
-        winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, 
-            'Software\\Mobatek\\MobaXterm'
-        ), 
-        'SessionP'
-    ); assert(ValueType == winreg.REG_SZ)
+# =====================================================================
+# DPAPI helper: auto-derive the AES key without typing the master password.
+# MobaXterm protects its master-password hash with CryptProtectData using
+# SessionP as entropy.  The blob lives in the registry sub-key \M or the
+# ini [Sesspass] section.
+# =====================================================================
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_char))]
 
-    cipher = MobaXtermCrypto(
-        platform.node().encode('ansi'), 
-        os.getlogin().encode('ansi'), 
-        Value.encode('ansi')
-    )
 
-try:
-    Key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Software\\Mobatek\\MobaXterm\\C')
+def _blob(data: bytes) -> DATA_BLOB:
+    buf = ctypes.create_string_buffer(data, len(data))
+    return DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
 
-    print('Credentials'.center(48, '-'))
 
+def dpapi_unprotect(data: bytes, entropy: bytes) -> bytes:
+    pin, pent, pout = _blob(data), _blob(entropy), DATA_BLOB()
+    if not ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(pin), None, ctypes.byref(pent), None, None, 0, ctypes.byref(pout)):
+        raise ctypes.WinError()
+    out = ctypes.string_at(pout.pbData, pout.cbData)
+    ctypes.windll.kernel32.LocalFree(pout.pbData)
+    return out
+
+
+DPAPI_HEADER = bytes.fromhex('01000000d08c9ddf0115d1118c7a00c04fc297eb')
+
+
+# =====================================================================
+# Config source: registry (installed MobaXterm) or MobaXterm.ini (portable)
+# =====================================================================
+def _enum_reg_values(root, subkey):
+    try:
+        k = winreg.OpenKey(root, subkey)
+    except OSError:
+        return {}
+    out = {}
     for i in itertools.count(0):
         try:
-            ValueName, Value, ValueType = winreg.EnumValue(Key, i)
-            assert(ValueType == winreg.REG_SZ)
-
-            CredentialUsername, CredentialPassword = Value.split(':')
-
-            CredentialPassword = cipher.DecryptCredential(
-                CredentialPassword
-            ).decode('ansi')
-
-            print('[*] Name:     %s' % ValueName)
-            print('[*] Username: %s' % CredentialUsername)
-            print('[*] Password: %s' % CredentialPassword)
-            print('')
+            name, val, typ = winreg.EnumValue(k, i)
+            out[name] = val
         except OSError:
             break
-except FileNotFoundError:
-    pass
+    return out
 
-try:
-    Key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Software\\Mobatek\\MobaXterm\\P')
 
-    print('Passwords'.center(48, '-'))
+def _load_registry_config():
+    base = r'Software\Mobatek\MobaXterm'
+    try:
+        winreg.OpenKey(winreg.HKEY_CURRENT_USER, base)
+    except OSError:
+        return None
+    session_p, _ = winreg.QueryValueEx(winreg.HKEY_CURRENT_USER, base)
+    return {
+        'source': 'registry',
+        'path': 'HKCU\\' + base,
+        'session_p': str(session_p),
+        'sesspass': _enum_reg_values(winreg.HKEY_CURRENT_USER, base + '\\M'),
+        'passwords': _enum_reg_values(winreg.HKEY_CURRENT_USER, base + '\\P'),
+        'credentials': _enum_reg_values(winreg.HKEY_CURRENT_USER, base + '\\C'),
+    }
 
-    for i in itertools.count(0):
+
+def _parse_ini(path):
+    sections = {}
+    cur = None
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith(';'):
+                continue
+            if line.startswith('[') and line.endswith(']'):
+                cur = line[1:-1].strip()
+                sections.setdefault(cur, {})
+            elif '=' in line and cur is not None:
+                k, v = line.split('=', 1)
+                sections[cur][k.strip()] = v.strip()
+    return sections
+
+
+def _load_ini_config(path):
+    ini = _parse_ini(path)
+    return {
+        'source': 'ini',
+        'path': path,
+        'session_p': ini.get('Misc', {}).get('SessionP', ''),
+        'sesspass': ini.get('Sesspass', {}),
+        'passwords': ini.get('Passwords', {}),
+        'credentials': ini.get('Credentials', {}),
+    }
+
+
+_PRUNE_DIRS = {
+    'Windows', '$Recycle.Bin', 'System Volume Information', 'Recovery',
+    'Program Files', 'Program Files (x86)', 'node_modules', '.git',
+    'AppData', 'python', 'venv', '.venv',
+}
+
+
+def _search_portable_ini(max_dirs=30000):
+    """Look for MobaXterm.ini next to a portable MobaXterm.exe (bounded search)."""
+    roots = [d + ':\\' for d in string.ascii_uppercase if os.path.isdir(d + ':\\')]
+    visited = 0
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            visited += 1
+            if visited > max_dirs:
+                dirnames[:] = []
+                continue
+            depth = dirpath[len(root):].count(os.sep)
+            if depth >= 3:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [x for x in dirnames if x not in _PRUNE_DIRS]
+            if 'MobaXterm.ini' in filenames:
+                return os.path.join(dirpath, 'MobaXterm.ini')
+    return None
+
+
+def load_config(ini_override=None):
+    if ini_override:
+        if os.path.isfile(ini_override):
+            return _load_ini_config(ini_override)
+        raise FileNotFoundError('Ini file not found: %s' % ini_override)
+
+    cfg = _load_registry_config()
+    if cfg is not None:
+        return cfg
+
+    env = os.environ.get('MOBAXTERM_INI')
+    cands = []
+    if env and os.path.isfile(env):
+        cands.append(env)
+    cands.append(os.path.join(os.environ.get('APPDATA', ''), 'MobaXterm', 'MobaXterm.ini'))
+    cands.append(os.path.join(os.path.abspath('.'), 'MobaXterm.ini'))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'MobaXterm.ini'))
+    for p in cands:
+        if os.path.isfile(p):
+            return _load_ini_config(p)
+
+    p = _search_portable_ini()
+    if p:
+        return _load_ini_config(p)
+    return None
+
+
+# =====================================================================
+# Key derivation + decryption (handles v25+ '_@' inline-IV and <=v24 fixed-IV)
+# =====================================================================
+def derive_key(cfg, master_password=None):
+    """Return (key, description)."""
+    if master_password is not None:
+        return SHA512.new(master_password.encode('utf-8')).digest()[:32], 'master-password'
+    sp = str(cfg['session_p'])
+    for name, val in cfg['sesspass'].items():
         try:
-            ValueName, Value, ValueType = winreg.EnumValue(Key, i)
-            assert(ValueType == winreg.REG_SZ)
+            tail = base64.b64decode(val)
+            master_hash = dpapi_unprotect(DPAPI_HEADER + tail, sp.encode('utf-8'))
+            return base64.b64decode(master_hash)[:32], 'DPAPI (%s)' % name
+        except Exception:
+            continue
+    return None, None
 
-            ConnUsername, ConnHostname = ValueName.split('@')
-            if ':' in ConnUsername:
-                ConnUsername = ConnUsername.split(':')[-1]
-            
-            ConnPassword = cipher.DecryptPassword(
-                Value, 
-                ConnHostname.encode('ansi'), 
-                ConnUsername.encode('ansi')
-            ).decode('ansi')
 
-            print('[*] Name:     %s' % ValueName)
-            print('[*] Password: %s' % ConnPassword)
-            print('')
-        except OSError:
-            break
-except FileNotFoundError:
-    pass
+def decrypt_stored(key, stored):
+    """Decrypt one stored password/credential string."""
+    if stored.startswith('_@'):
+        # MobaXterm v25+: "_@" + 16-char IV + base64(AES-256-CFB8 ciphertext)
+        iv = stored[2:18].encode('latin1')
+        body = base64.b64decode(stored, altchars=b'@_')[15:]
+        return AES.new(key, AES.MODE_CFB, iv, segment_size=8).decrypt(body)
+    # MobaXterm <= v24: full string, fixed IV = AES-ECB(key, 0)
+    ct = base64.b64decode(stored, altchars=b'@_')
+    iv = AES.new(key, AES.MODE_ECB).encrypt(b'\x00' * 16)
+    return AES.new(key, AES.MODE_CFB, iv, segment_size=8).decrypt(ct)
 
+
+def _decode(b):
+    try:
+        return b.decode('utf-8')
+    except UnicodeDecodeError:
+        return b.decode('latin1')
+
+
+def main():
+    master_password = None
+    ini_override = None
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == '--ini':
+            i += 1
+            if i >= len(args):
+                print('--ini requires a path.')
+                return 1
+            ini_override = args[i]
+        elif args[i].startswith('-'):
+            print('Unknown option: %s' % args[i])
+            return 1
+        else:
+            master_password = args[i]
+        i += 1
+
+    try:
+        cfg = load_config(ini_override)
+    except FileNotFoundError as e:
+        print('[!] %s' % e)
+        return 1
+
+    if cfg is None:
+        print('[!] Cannot locate MobaXterm configuration.')
+        print('    Pass the ini file explicitly:  ShowMobaXterm.py --ini <path-to-MobaXterm.ini>')
+        return 1
+
+    print('[+] Config source: %s  (%s)' % (cfg['source'], cfg['path']))
+
+    key, how = derive_key(cfg, master_password)
+    if key is None:
+        print('[!] Could not auto-derive the AES key (DPAPI) and no master password was given.')
+        print('    Run again with your MobaXterm master password:  ShowMobaXterm.py <master_password>')
+        return 1
+    print('[+] AES key derived via: %s' % how)
+
+    credentials = cfg['credentials']
+    if credentials:
+        print('Credentials'.center(48, '-'))
+        for name, val in credentials.items():
+            user, _, enc = val.partition(':')
+            try:
+                pw = _decode(decrypt_stored(key, enc))
+                print('[*] Name:     %s' % name)
+                print('[*] Username: %s' % user)
+                print('[*] Password: %s' % pw)
+                print('')
+            except Exception as e:
+                print('[*] Name:     %s' % name)
+                print('[*] (failed to decrypt: %s)' % e)
+                print('')
+
+    passwords = cfg['passwords']
+    if passwords:
+        print('Passwords'.center(48, '-'))
+        for name, val in passwords.items():
+            try:
+                pw = _decode(decrypt_stored(key, val))
+                print('[*] Name:     %s' % name)
+                print('[*] Password: %s' % pw)
+                print('')
+            except Exception as e:
+                print('[*] Name:     %s' % name)
+                print('[*] (failed to decrypt: %s)' % e)
+                print('')
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
