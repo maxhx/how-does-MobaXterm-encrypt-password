@@ -1,23 +1,35 @@
-Drunkencrow Fork Update
+# Drunkencrow Fork Update
 
-This fork includes a fix to ShowMobaXterm.py for reading the SessionP value from the Windows Registry.
+**This fork includes a fix to `ShowMobaXterm.py` for correctly reading the `SessionP` value from the Windows Registry.**
 
-The original registry-loading code attempted to call winreg.QueryValueEx() using HKEY_CURRENT_USER directly and passed the MobaXterm registry path as the value name. On my Windows installation, this caused:
+## What was fixed
 
+The original registry-loading code attempted to call `winreg.QueryValueEx()` using `HKEY_CURRENT_USER` directly and passed the MobaXterm registry path as the value name.
+
+On my Windows installation, this caused:
+
+```text
 [WinError 2] The system cannot find the file specified
+```
 
 The registry lookup was changed to first open:
 
+```text
 HKEY_CURRENT_USER\Software\Mobatek\MobaXterm
+```
 
-and then read the SessionP value from that opened registry key.
+and then read the `SessionP` value from that opened registry key.
+
+## Configuration support
 
 The script still supports both:
 
-Installed MobaXterm configurations stored in the Windows Registry
-MobaXterm.ini configurations, including portable installations
+* Installed MobaXterm configurations stored in the Windows Registry
+* `MobaXterm.ini` configurations, including portable installations
 
-This update was made with the assistance of ChatGPT. I know very little about coding, but I tested this change on my own Windows/MobaXterm installation and confirmed that it resolved the registry-loading error.
+> **This update was made with the assistance of ChatGPT. I know very little about coding, but I tested this change on my own Windows/MobaXterm installation and confirmed that it resolved the registry-loading error.**
+
+---
 
 # Reveal password encrypted by MobaXterm
 
