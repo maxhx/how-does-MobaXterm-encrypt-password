@@ -220,7 +220,10 @@ def _load_registry_config():
         winreg.OpenKey(winreg.HKEY_CURRENT_USER, base)
     except OSError:
         return None
-    session_p, _ = winreg.QueryValueEx(winreg.HKEY_CURRENT_USER, base)
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k:
+        session_p, _ = winreg.QueryValueEx(k, 'SessionP')
+
     return {
         'source': 'registry',
         'path': 'HKCU\\' + base,
