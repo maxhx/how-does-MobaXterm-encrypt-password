@@ -30,6 +30,17 @@ The script still supports both:
 > **This update was made with the assistance of ChatGPT. I know very little about coding, but I tested this change on my own Windows/MobaXterm installation and confirmed that it resolved the registry-loading error.**
 
 ---
+## Prerequisites
+
+Python 3 is required.
+
+Install the required Python packages with:
+
+```powershell
+cd python3
+python -m pip install -r requirement.txt
+
+---
 
 # Reveal password encrypted by MobaXterm
 
