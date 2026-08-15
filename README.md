@@ -40,7 +40,6 @@ Install the required Python packages with:
 cd python3
 python -m pip install -r requirement.txt
 ```
----
 
 # Reveal password encrypted by MobaXterm
 
