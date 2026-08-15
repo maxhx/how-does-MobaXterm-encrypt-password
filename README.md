@@ -39,7 +39,7 @@ Install the required Python packages with:
 ```powershell
 cd python3
 python -m pip install -r requirement.txt
-
+```
 ---
 
 # Reveal password encrypted by MobaXterm
